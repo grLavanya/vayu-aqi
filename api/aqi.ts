@@ -1,380 +1,325 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { calculateCpcbAqi } from '../src/lib/cpcbAqi.js';
-type TimedValue = { value: unknown; timeMs: number };
+import { haversineKm, INDIA_BOUNDS, isWithinIndia } from '../src/lib/geo.js';
+import { getErrorMessage } from '../src/lib/errors.js';
+import type { AqiReading } from '../src/lib/aqiTypes.js';
 
-export interface AqiResponse {
-  aqi: number;
-  pm25: number;
-  pm10: number | null;
-  city: string;
-  source: string;
-  station: string;
-  distanceKm: number;
-  timestamp: number;
-  fallbackReason?: string;
-  keyPresent?: boolean;
+export type AqiResponse = AqiReading;
+
+const OPENAQ_BASE_URL = 'https://api.openaq.org/v3';
+const OPEN_METEO_URL = 'https://air-quality-api.open-meteo.com/v1/air-quality';
+const SEARCH_RADIUS_M = 25000;
+const PAGE_SIZE = 100;
+const MAX_PAGES = 3;
+const MAX_STATIONS_TO_QUERY = 3;
+const MAX_READING_AGE_MS = 3 * 60 * 60 * 1000;
+const MAX_CITY_LENGTH = 80;
+const UNKNOWN_DISTANCE_KM = 9999;
+const CACHE_CONTROL = 's-maxage=600, stale-while-revalidate=300';
+const FETCH_ERROR_MESSAGE = "We couldn't fetch the air reading right now";
+
+type OpenAqDate = string | { utc?: string; local?: string } | null | undefined;
+
+interface OpenAqSensor {
+  id: number;
+  name?: string;
+  parameter?: { name?: string };
 }
 
-function getDistanceKm(
-  lat1: number,
-  lon1: number,
-  lat2: number,
-  lon2: number,
-): number {
-  const R = 6371; // Earth's radius in km
-  const dLat = ((lat2 - lat1) * Math.PI) / 180;
-  const dLon = ((lon2 - lon1) * Math.PI) / 180;
-  const a =
-    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-    Math.cos((lat1 * Math.PI) / 180) *
-    Math.cos((lat2 * Math.PI) / 180) *
-    Math.sin(dLon / 2) *
-    Math.sin(dLon / 2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  return Math.round(R * c * 10) / 10;
+interface OpenAqLocation {
+  id: number;
+  name?: string;
+  locality?: string;
+  datetimeLast?: OpenAqDate;
+  coordinates?: { latitude?: number; longitude?: number };
+  distance?: number;
+  sensors?: OpenAqSensor[];
 }
 
-export default async function handler(
-  req: VercelRequest,
-  res: VercelResponse,
-) {
-  // Query param parsing (works in Vercel and generic Node/Express/Vite requests)
+interface OpenAqMeasurement {
+  value?: unknown;
+  sensorsId?: number;
+  sensorId?: number;
+  sensors_id?: number;
+  parameter?: string | { name?: string };
+  datetime?: OpenAqDate;
+  period?: { datetimeTo?: OpenAqDate };
+}
+
+interface StationCandidate extends OpenAqLocation {
+  distKm: number;
+}
+
+interface TimedValue {
+  value: number;
+  timeMs: number;
+}
+
+type OpenAqOutcome = { reading: AqiReading } | { reason: string };
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+/** Lower-case and strip punctuation so "PM2.5", "pm25" and "PM 2.5" all match. */
+function normaliseName(name: string | undefined): string {
+  return (name ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+function dateToMs(date: OpenAqDate): number {
+  const raw = typeof date === 'string' ? date : (date?.utc ?? date?.local);
+  const ms = raw ? new Date(raw).getTime() : 0;
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function formatAgeHours(ageMs: number | null): string {
+  return ageMs !== null ? (ageMs / (1000 * 60 * 60)).toFixed(1) : 'unknown';
+}
+
+function sensorIdsFor(sensors: OpenAqSensor[], paramKey: string): Set<number> {
+  return new Set(
+    sensors
+      .filter((s) => normaliseName(s.parameter?.name || s.name) === paramKey)
+      .map((s) => s.id),
+  );
+}
+
+/** Most recent value for one parameter, ignoring anything older than 3 hours. */
+function latestFreshValue(
+  measurements: OpenAqMeasurement[],
+  sensorIds: Set<number>,
+  paramKey: string,
+  now: number,
+): TimedValue | null {
+  let best: TimedValue | null = null;
+
+  for (const m of measurements) {
+    const sensorId = m.sensorsId ?? m.sensorId ?? m.sensors_id;
+    const paramName = normaliseName(
+      typeof m.parameter === 'string' ? m.parameter : m.parameter?.name,
+    );
+    const matches = (sensorId ? sensorIds.has(sensorId) : false) || paramName === paramKey;
+    if (!matches || typeof m.value !== 'number') continue;
+
+    const timeMs = dateToMs(m.datetime) || dateToMs(m.period?.datetimeTo);
+    if (timeMs <= 0 || now - timeMs > MAX_READING_AGE_MS) continue;
+
+    if (!best || timeMs > best.timeMs) {
+      best = { value: m.value, timeMs };
+    }
+  }
+
+  return best;
+}
+
+function stationDistanceKm(loc: OpenAqLocation, lat: number, lon: number): number {
+  const { latitude, longitude } = loc.coordinates ?? {};
+  if (typeof latitude === 'number' && typeof longitude === 'number') {
+    return haversineKm(lat, lon, latitude, longitude);
+  }
+  if (typeof loc.distance === 'number') {
+    return loc.distance > 100 ? round1(loc.distance / 1000) : round1(loc.distance);
+  }
+  return UNKNOWN_DISTANCE_KM;
+}
+
+async function fetchNearbyLocations(
+  lat: number,
+  lon: number,
+  apiKey: string,
+): Promise<{ locations: OpenAqLocation[]; errorReason: string }> {
+  const coordinates = encodeURIComponent(`${lat.toFixed(4)},${lon.toFixed(4)}`);
+  let locations: OpenAqLocation[] = [];
+
+  for (let page = 1; page <= MAX_PAGES; page++) {
+    const url = `${OPENAQ_BASE_URL}/locations?coordinates=${coordinates}&radius=${SEARCH_RADIUS_M}&parameters_id=2&limit=${PAGE_SIZE}&page=${page}`;
+    const res = await fetch(url, { headers: { 'X-API-Key': apiKey } });
+
+    if (!res.ok) {
+      return {
+        locations,
+        errorReason: page === 1 ? `HTTP status ${res.status} from OpenAQ` : '',
+      };
+    }
+
+    const data = (await res.json()) as {
+      results?: OpenAqLocation[];
+      meta?: { found?: number };
+    };
+    const results = Array.isArray(data.results) ? data.results : [];
+    locations = locations.concat(results);
+
+    const found = typeof data.meta?.found === 'number' ? data.meta.found : 0;
+    if (results.length < PAGE_SIZE || locations.length >= found) break;
+  }
+
+  return { locations, errorReason: '' };
+}
+
+async function readStation(
+  station: StationCandidate,
+  requestedCity: string,
+  apiKey: string,
+  now: number,
+): Promise<AqiReading | null> {
+  const res = await fetch(`${OPENAQ_BASE_URL}/locations/${station.id}/latest`, {
+    headers: { 'X-API-Key': apiKey },
+  });
+  if (!res.ok) return null;
+
+  const data = (await res.json()) as { results?: OpenAqMeasurement[] };
+  const measurements = Array.isArray(data.results) ? data.results : [];
+  const sensors = Array.isArray(station.sensors) ? station.sensors : [];
+
+  const pm25 = latestFreshValue(measurements, sensorIdsFor(sensors, 'pm25'), 'pm25', now);
+  if (!pm25) return null;
+
+  // PM10 must come from the same station; if missing or stale, AQI uses PM2.5 alone.
+  const pm10 = latestFreshValue(measurements, sensorIdsFor(sensors, 'pm10'), 'pm10', now);
+
+  const pm25Value = round1(pm25.value);
+  const pm10Value = pm10 ? round1(pm10.value) : null;
+  const aqi = calculateCpcbAqi({ pm25: pm25Value, pm10: pm10Value });
+  if (aqi === null) return null;
+
+  return {
+    aqi,
+    pm25: pm25Value,
+    pm10: pm10Value,
+    city: requestedCity || station.locality || station.name || 'India',
+    source: 'OpenAQ',
+    station: station.name || 'OpenAQ Station',
+    distanceKm: station.distKm,
+    timestamp: pm25.timeMs,
+  };
+}
+
+/** Primary source: nearest fresh OpenAQ station within 25 km. */
+async function fetchFromOpenAq(
+  lat: number,
+  lon: number,
+  requestedCity: string,
+  apiKey: string,
+): Promise<OpenAqOutcome> {
+  try {
+    const { locations, errorReason } = await fetchNearbyLocations(lat, lon, apiKey);
+    if (locations.length === 0) {
+      return { reason: errorReason || 'zero stations found within 25 km' };
+    }
+
+    const now = Date.now();
+    let freshestAgeMs: number | null = null;
+    const fresh: StationCandidate[] = [];
+
+    // Drop stations whose last update is older than 3 hours before calling /latest.
+    for (const loc of locations) {
+      const lastUpdateMs = dateToMs(loc.datetimeLast);
+      if (!lastUpdateMs) continue;
+
+      const ageMs = now - lastUpdateMs;
+      if (freshestAgeMs === null || ageMs < freshestAgeMs) freshestAgeMs = ageMs;
+      if (ageMs <= MAX_READING_AGE_MS) {
+        fresh.push({ ...loc, distKm: stationDistanceKm(loc, lat, lon) });
+      }
+    }
+    fresh.sort((a, b) => a.distKm - b.distKm);
+
+    const staleReason = `${locations.length} stations checked within 25 km, all readings older than 3 hours (freshest was ${formatAgeHours(freshestAgeMs)} hours old)`;
+    if (fresh.length === 0) return { reason: staleReason };
+
+    for (const station of fresh.slice(0, MAX_STATIONS_TO_QUERY)) {
+      const reading = await readStation(station, requestedCity, apiKey, now);
+      if (reading) return { reading };
+    }
+    return { reason: staleReason };
+  } catch (err) {
+    return { reason: `OpenAQ request failed (${getErrorMessage(err, 'network error')})` };
+  }
+}
+
+/** Fallback source: modelled CAMS estimate from Open-Meteo, labelled as such. */
+async function fetchFromOpenMeteo(
+  lat: number,
+  lon: number,
+  requestedCity: string,
+): Promise<AqiReading | null> {
+  try {
+    const res = await fetch(
+      `${OPEN_METEO_URL}?latitude=${lat}&longitude=${lon}&current=pm2_5,pm10&timezone=auto`,
+    );
+    if (!res.ok) return null;
+
+    const data = (await res.json()) as {
+      current?: { pm2_5?: unknown; pm10?: unknown; time?: string };
+    };
+    const current = data.current;
+    if (!current) return null;
+
+    const rawPm25 = current.pm2_5;
+    const rawPm10 = current.pm10;
+    const hasPm25 = typeof rawPm25 === 'number';
+    const hasPm10 = typeof rawPm10 === 'number';
+    if (!hasPm25 && !hasPm10) return null;
+
+    const pm25 = hasPm25 ? round1(rawPm25) : 0;
+    const pm10 = hasPm10 ? round1(rawPm10) : null;
+    const aqi = calculateCpcbAqi({ pm25: hasPm25 ? pm25 : null, pm10 });
+    if (aqi === null) return null;
+
+    const parsedTime = current.time ? new Date(current.time).getTime() : NaN;
+
+    return {
+      aqi,
+      pm25,
+      pm10,
+      city: requestedCity || 'India',
+      source: 'Modelled estimate (CAMS via Open-Meteo)',
+      station: 'Model grid',
+      distanceKm: 0,
+      timestamp: Number.isNaN(parsedTime) ? Date.now() : parsedTime,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export default async function handler(req: VercelRequest, res: VercelResponse) {
   const query = (req.query ?? {}) as Record<string, string | undefined>;
-  const rawLat = query.lat;
-  const rawLon = query.lon;
-  const requestedCity = query.city?.trim() || '';
+  const lat = parseFloat(query.lat ?? '');
+  const lon = parseFloat(query.lon ?? '');
+  const requestedCity = (query.city?.trim() ?? '').slice(0, MAX_CITY_LENGTH);
 
-  const lat = parseFloat(rawLat ?? '');
-  const lon = parseFloat(rawLon ?? '');
-
-  // Validation: numbers, roughly inside India (lat 6-37, lon 68-98)
-  if (
-    isNaN(lat) ||
-    isNaN(lon) ||
-    lat < 6 ||
-    lat > 37 ||
-    lon < 68 ||
-    lon > 98
-  ) {
+  if (!isWithinIndia(lat, lon)) {
+    const { minLat, maxLat, minLon, maxLon } = INDIA_BOUNDS;
     return res.status(400).json({
-      error:
-        'Coordinates must be valid numbers within India (latitude 6 to 37, longitude 68 to 98).',
+      error: `Coordinates must be valid numbers within India (latitude ${minLat} to ${maxLat}, longitude ${minLon} to ${maxLon}).`,
     });
   }
 
-  // Set Cache-Control header
-  res.setHeader('Cache-Control', 's-maxage=600, stale-while-revalidate=300');
+  res.setHeader('Cache-Control', CACHE_CONTROL);
 
-  // Read OpenAQ API Key from environment. NEVER send to browser or log the key value.
-  const openAqKey = process.env.OPENAQ_API_KEY?.trim();
-  const keyPresent = Boolean(openAqKey);
-  let fallbackReason = '';
-  // Diagnostics (key status, internal error text) are for local debugging only.
+  // The OpenAQ key stays server-side: never sent to the browser or logged.
+  const apiKey = process.env.OPENAQ_API_KEY?.trim();
+  const keyPresent = Boolean(apiKey);
+  // Diagnostics are for local debugging only, never exposed in production.
   const exposeDiagnostics = process.env.VERCEL_ENV !== 'production';
 
-  // 1. PRIMARY SOURCE: OpenAQ v3
-  if (!openAqKey) {
-    fallbackReason = 'key missing';
-  } else {
-    try {
-      const coordsStr = `${lat.toFixed(4)},${lon.toFixed(4)}`;
-      let locations: any[] = [];
-      let page = 1;
-      const maxPages = 3;
-
-      // Query /v3/locations with coordinates, radius=25000, parameters_id=2 (PM2.5) and limit=100
-      while (page <= maxPages) {
-        const pageUrl = `https://api.openaq.org/v3/locations?coordinates=${encodeURIComponent(coordsStr)}&radius=25000&parameters_id=2&limit=100&page=${page}`;
-        const locRes = await fetch(pageUrl, {
-          headers: {
-            'X-API-Key': openAqKey,
-          },
-        });
-
-        if (!locRes.ok) {
-          if (page === 1) {
-            fallbackReason = `HTTP status ${locRes.status} from OpenAQ`;
-          }
-          break;
-        }
-
-        const locData = await locRes.json();
-        const pageResults = Array.isArray(locData.results) ? locData.results : [];
-        locations = locations.concat(pageResults);
-        const found = typeof locData.meta?.found === 'number' ? locData.meta.found : 0;
-        if (pageResults.length < 100 || locations.length >= found) {
-          break;
-        }
-        page++;
-      }
-
-      const totalStationsChecked = locations.length;
-      if (totalStationsChecked === 0) {
-        if (!fallbackReason) {
-          fallbackReason = 'zero stations found within 25 km';
-        }
-      } else {
-        const threeHoursMs = 3 * 60 * 60 * 1000;
-        const now = Date.now();
-        let freshestAgeMs: number | null = null;
-
-        // Inspect per-location datetimeLast and drop any location whose last update is older than 3 hours BEFORE calling /latest
-        const freshLocations = locations
-          .filter((loc: any) => {
-            const rawDt =
-              loc.datetimeLast?.utc ??
-              loc.datetimeLast?.local ??
-              loc.datetimeLast;
-            const lastUpdateMs = rawDt ? new Date(rawDt).getTime() : 0;
-            if (lastUpdateMs && !isNaN(lastUpdateMs)) {
-              const ageMs = now - lastUpdateMs;
-              if (freshestAgeMs === null || ageMs < freshestAgeMs) {
-                freshestAgeMs = ageMs;
-              }
-              return ageMs <= threeHoursMs;
-            }
-            return false;
-          })
-          .map((loc: any) => {
-            const locLat = loc.coordinates?.latitude;
-            const locLon = loc.coordinates?.longitude;
-            let distKm = 9999;
-            if (typeof locLat === 'number' && typeof locLon === 'number') {
-              distKm = getDistanceKm(lat, lon, locLat, locLon);
-            } else if (typeof loc.distance === 'number') {
-              distKm =
-                loc.distance > 100
-                  ? Math.round((loc.distance / 1000) * 10) / 10
-                  : Math.round(loc.distance * 10) / 10;
-            }
-            return { ...loc, distKm };
-          })
-          .sort((a: any, b: any) => a.distKm - b.distKm);
-
-        if (freshLocations.length === 0) {
-          const freshestHours =
-            freshestAgeMs !== null
-              ? (freshestAgeMs / (1000 * 60 * 60)).toFixed(1)
-              : 'unknown';
-          fallbackReason = `${totalStationsChecked} stations checked within 25 km, all readings older than 3 hours (freshest was ${freshestHours} hours old)`;
-        } else {
-          // Call /latest for the nearest 3 only
-          for (const station of freshLocations.slice(0, 3)) {
-            const sensors = Array.isArray(station.sensors)
-              ? station.sensors
-              : [];
-
-            const pm25SensorIds = new Set(
-              sensors
-                .filter((s: any) => {
-                  const name = (s.parameter?.name || s.name || '')
-                    .toLowerCase()
-                    .replace(/[^a-z0-9]/g, '');
-                  return name === 'pm25';
-                })
-                .map((s: any) => s.id),
-            );
-
-            const pm10SensorIds = new Set(
-              sensors
-                .filter((s: any) => {
-                  const name = (s.parameter?.name || s.name || '')
-                    .toLowerCase()
-                    .replace(/[^a-z0-9]/g, '');
-                  return name === 'pm10';
-                })
-                .map((s: any) => s.id),
-            );
-
-            // Fetch latest sensor readings for this station
-            const latestUrl = `https://api.openaq.org/v3/locations/${station.id}/latest`;
-            const latestRes = await fetch(latestUrl, {
-              headers: {
-                'X-API-Key': openAqKey,
-              },
-            });
-
-            if (!latestRes.ok) {
-              continue;
-            }
-
-            const latestData = await latestRes.json();
-            const measurements = Array.isArray(latestData.results)
-              ? latestData.results
-              : [];
-
-            // Ignore any sensor value whose own timestamp is older than 3 hours
-            const freshPm25 = measurements
-              .filter((m: any) => {
-                const sId = m.sensorsId ?? m.sensorId ?? m.sensors_id;
-                const pName = (
-                  typeof m.parameter === 'string'
-                    ? m.parameter
-                    : m.parameter?.name || ''
-                )
-                  .toLowerCase()
-                  .replace(/[^a-z0-9]/g, '');
-                return (sId && pm25SensorIds.has(sId)) || pName === 'pm25';
-              })
-              .map((m: any) => {
-                const rawTime =
-                  m.datetime?.utc ??
-                  m.datetime?.local ??
-                  m.datetime ??
-                  m.period?.datetimeTo?.utc ??
-                  m.period?.datetimeTo;
-                const timeMs = rawTime ? new Date(rawTime).getTime() : 0;
-                return { value: m.value, timeMs };
-              })
-              .filter(
-                (m: TimedValue) =>
-                  typeof m.value === 'number' &&
-                  m.timeMs > 0 &&
-                  now - m.timeMs <= threeHoursMs,
-              )
-              .sort((a: TimedValue, b: TimedValue) => b.timeMs - a.timeMs);
-
-            if (freshPm25.length === 0) {
-              continue;
-            }
-
-            const chosenPm25 = freshPm25[0];
-            const pm25Val = Math.round(chosenPm25.value * 10) / 10;
-            const readingTimestamp = chosenPm25.timeMs;
-
-            // Use PM2.5 and PM10 only from the same station. If PM10 is missing or stale, compute AQI from PM2.5 alone.
-            const freshPm10 = measurements
-              .filter((m: any) => {
-                const sId = m.sensorsId ?? m.sensorId ?? m.sensors_id;
-                const pName = (
-                  typeof m.parameter === 'string'
-                    ? m.parameter
-                    : m.parameter?.name || ''
-                )
-                  .toLowerCase()
-                  .replace(/[^a-z0-9]/g, '');
-                return (sId && pm10SensorIds.has(sId)) || pName === 'pm10';
-              })
-              .map((m: any) => {
-                const rawTime =
-                  m.datetime?.utc ??
-                  m.datetime?.local ??
-                  m.datetime ??
-                  m.period?.datetimeTo?.utc ??
-                  m.period?.datetimeTo;
-                const timeMs = rawTime ? new Date(rawTime).getTime() : 0;
-                return { value: m.value, timeMs };
-              })
-              .filter(
-                (m: TimedValue) =>
-                  typeof m.value === 'number' &&
-                  m.timeMs > 0 &&
-                  now - m.timeMs <= threeHoursMs,
-              )
-              .sort((a: TimedValue, b: TimedValue) => b.timeMs - a.timeMs);
-
-            const pm10Val =
-              freshPm10.length > 0
-                ? Math.round(freshPm10[0].value * 10) / 10
-                : null;
-
-            const aqi = calculateCpcbAqi({
-              pm25: pm25Val,
-              pm10: pm10Val,
-            });
-
-            if (aqi !== null) {
-              const result: AqiResponse = {
-                aqi,
-                pm25: pm25Val,
-                pm10: pm10Val,
-                city: requestedCity || station.locality || station.name,
-                source: 'OpenAQ',
-                station: station.name || 'OpenAQ Station',
-                distanceKm: station.distKm,
-                timestamp: readingTimestamp,
-              };
-              return res.status(200).json(result);
-            }
-          }
-
-          if (!fallbackReason) {
-            const freshestHours =
-              freshestAgeMs !== null
-                ? (freshestAgeMs / (1000 * 60 * 60)).toFixed(1)
-                : 'unknown';
-            fallbackReason = `${totalStationsChecked} stations checked within 25 km, all readings older than 3 hours (freshest was ${freshestHours} hours old)`;
-          }
-        }
-      }
-    } catch (err: any) {
-      fallbackReason = `OpenAQ request failed (${err.message || 'network error'})`;
+  let fallbackReason = 'key missing';
+  if (apiKey) {
+    const outcome = await fetchFromOpenAq(lat, lon, requestedCity, apiKey);
+    if ('reading' in outcome) {
+      return res.status(200).json(outcome.reading);
     }
+    fallbackReason = outcome.reason;
   }
 
-  // Log fallback reason server-side (never log the API key itself)
-  console.log(
-    `[api/aqi] OpenAQ skipped: ${fallbackReason} | keyPresent: ${keyPresent}`,
-  );
+  console.log(`[api/aqi] OpenAQ skipped: ${fallbackReason} | keyPresent: ${keyPresent}`);
+  const diagnostics = exposeDiagnostics ? { fallbackReason, keyPresent } : {};
 
-  // 2. FALLBACK: Open-Meteo Air Quality API
-  try {
-    const omUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}&current=pm2_5,pm10&timezone=auto`;
-    const omRes = await fetch(omUrl);
-
-    if (omRes.ok) {
-      const omData = await omRes.json();
-      const current = omData.current;
-
-      if (
-        current &&
-        (typeof current.pm2_5 === 'number' || typeof current.pm10 === 'number')
-      ) {
-        const pm25Val =
-          typeof current.pm2_5 === 'number'
-            ? Math.round(current.pm2_5 * 10) / 10
-            : 0;
-        const pm10Val =
-          typeof current.pm10 === 'number'
-            ? Math.round(current.pm10 * 10) / 10
-            : null;
-
-        const aqi = calculateCpcbAqi({
-          pm25: typeof current.pm2_5 === 'number' ? pm25Val : null,
-          pm10: pm10Val,
-        });
-
-        if (aqi !== null) {
-          let readingTimestamp = Date.now();
-          if (current.time) {
-            const parsedTime = new Date(current.time).getTime();
-            if (!isNaN(parsedTime)) {
-              readingTimestamp = parsedTime;
-            }
-          }
-
-          const result: AqiResponse = {
-            aqi,
-            pm25: pm25Val,
-            pm10: pm10Val,
-            city: requestedCity || 'India',
-            source: 'Modelled estimate (CAMS via Open-Meteo)',
-            station: 'Model grid',
-            distanceKm: 0,
-            timestamp: readingTimestamp,
-            ...(exposeDiagnostics ? { fallbackReason, keyPresent } : {}),
-          };
-          return res.status(200).json(result);
-        }
-      }
-    }
-  } catch {
-    // Both sources failed
+  const modelled = await fetchFromOpenMeteo(lat, lon, requestedCity);
+  if (modelled) {
+    return res.status(200).json({ ...modelled, ...diagnostics });
   }
 
-  // 3. If BOTH sources fail, return an error
-  return res.status(502).json({
-    error: "We couldn't fetch the air reading right now",
-    ...(exposeDiagnostics ? { fallbackReason, keyPresent } : {}),
-  });
+  return res.status(502).json({ error: FETCH_ERROR_MESSAGE, ...diagnostics });
 }

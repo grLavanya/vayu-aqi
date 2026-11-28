@@ -1,15 +1,7 @@
-export interface AqiReading {
-  aqi: number;
-  pm25: number;
-  pm10: number | null;
-  city: string;
-  source: string;
-  station: string;
-  distanceKm: number;
-  timestamp: number;
-  fallbackReason?: string;
-  keyPresent?: boolean;
-}
+import type { AqiReading } from './aqiTypes';
+import { isWithinIndia } from './geo';
+
+export type { AqiReading } from './aqiTypes';
 
 export interface LocationSuggestion {
   id: number;
@@ -25,7 +17,26 @@ export interface SavedLocation {
   longitude: number;
 }
 
+interface GeocodingResult extends LocationSuggestion {
+  country?: string;
+  country_code?: string;
+}
+
 const STORAGE_KEY = 'vayu_last_location';
+const GEOCODING_URL = 'https://geocoding-api.open-meteo.com/v1/search';
+const MIN_QUERY_LENGTH = 2;
+const MAX_SUGGESTIONS = 10;
+const FETCH_ERROR_MESSAGE = "We couldn't fetch the air reading right now";
+
+function isSavedLocation(value: unknown): value is SavedLocation {
+  if (typeof value !== 'object' || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.name === 'string' &&
+    typeof candidate.latitude === 'number' &&
+    typeof candidate.longitude === 'number'
+  );
+}
 
 export function saveLastLocation(location: SavedLocation): void {
   try {
@@ -39,56 +50,35 @@ export function getLastLocation(): SavedLocation | null {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return null;
-    const parsed = JSON.parse(raw);
-    if (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      typeof parsed.name === 'string' &&
-      typeof parsed.latitude === 'number' &&
-      typeof parsed.longitude === 'number'
-    ) {
-      return parsed as SavedLocation;
-    }
+    const parsed: unknown = JSON.parse(raw);
+    return isSavedLocation(parsed) ? parsed : null;
   } catch {
     // Ignore parse or storage errors
+    return null;
   }
-  return null;
 }
 
-/**
- * Search locations using Open-Meteo free geocoding API, restricted to India.
- */
-export async function searchLocations(
-  query: string,
-): Promise<LocationSuggestion[]> {
+function isIndianResult(result: GeocodingResult): boolean {
+  return (
+    result.country_code === 'IN' ||
+    result.country?.toLowerCase() === 'india' ||
+    isWithinIndia(result.latitude, result.longitude)
+  );
+}
+
+/** Search locations using the Open-Meteo geocoding API, restricted to India. */
+export async function searchLocations(query: string): Promise<LocationSuggestion[]> {
   const trimmed = query.trim();
-  if (trimmed.length < 2) return [];
+  if (trimmed.length < MIN_QUERY_LENGTH) return [];
 
-  const url = `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(
-    trimmed,
-  )}&count=10&language=en&format=json`;
-
+  const url = `${GEOCODING_URL}?name=${encodeURIComponent(trimmed)}&count=${MAX_SUGGESTIONS}&language=en&format=json`;
   const res = await fetch(url);
   if (!res.ok) return [];
 
-  const data = await res.json();
+  const data = (await res.json()) as { results?: GeocodingResult[] };
   const results = Array.isArray(data.results) ? data.results : [];
 
-  // Filter for India results
-  const indiaResults = results.filter((r: any) => {
-    return (
-      r.country_code === 'IN' ||
-      r.country?.toLowerCase() === 'india' ||
-      (typeof r.latitude === 'number' &&
-        r.latitude >= 6 &&
-        r.latitude <= 37 &&
-        typeof r.longitude === 'number' &&
-        r.longitude >= 68 &&
-        r.longitude <= 98)
-    );
-  });
-
-  return indiaResults.map((r: any) => ({
+  return results.filter(isIndianResult).map((r) => ({
     id: r.id,
     name: r.name,
     admin1: r.admin1,
@@ -97,9 +87,7 @@ export async function searchLocations(
   }));
 }
 
-/**
- * Fetch live AQI reading from the /api/aqi serverless proxy.
- */
+/** Fetch a live AQI reading from the /api/aqi serverless proxy. */
 export async function fetchAqiByCoords(
   lat: number,
   lon: number,
@@ -115,18 +103,14 @@ export async function fetchAqiByCoords(
 
   const res = await fetch(`/api/aqi?${params.toString()}`);
   if (!res.ok) {
-    const errorData = await res.json().catch(() => ({}));
-    throw new Error(
-      errorData.error || "We couldn't fetch the air reading right now",
-    );
+    const errorData: { error?: string } = await res.json().catch(() => ({}));
+    throw new Error(errorData.error || FETCH_ERROR_MESSAGE);
   }
 
   return (await res.json()) as AqiReading;
 }
 
-/**
- * Convenience helper to geocode city name and fetch AQI.
- */
+/** Convenience helper: geocode a city name, then fetch its AQI. */
 export async function getAqi(city: string): Promise<AqiReading> {
   const locations = await searchLocations(city);
   if (locations.length === 0) {
