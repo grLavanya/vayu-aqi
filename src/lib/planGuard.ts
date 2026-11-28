@@ -1,71 +1,107 @@
 import type { Plan, PlanAction, Swap } from './rulePlan';
 
-export function validateAction(action: any): action is PlanAction {
-  if (!action || typeof action !== 'object') return false;
-  if (typeof action.title !== 'string' || action.title.trim().length === 0) return false;
-  if (action.title.length > 90) return false;
-  if (typeof action.why !== 'string' || action.why.trim().length === 0) return false;
-  if (action.why.length > 160) return false;
-  return true;
+const MAX_TITLE_LENGTH = 90;
+const MAX_TEXT_LENGTH = 160;
+const MIN_DAY_ACTIONS = 2;
+const MAX_DAY_ACTIONS = 3;
+const INDOOR_TIP_COUNT = 3;
+const SWAP_COUNT = 3;
+/** Allowed difference between a number in the text and the real reading (rounding). */
+const MENTION_TOLERANCE = 1;
+/** Floating-point tolerance when matching standalone numbers to permitted values. */
+const PERMITTED_NUMBER_TOLERANCE = 0.6;
+
+// "AQI 150", "AQI of 150", "AQI level of 150", "AQI is 150"
+const AQI_MENTION =
+  /\b(?:aqi|air quality index)\s*(?:(?:of|is|level|levels|was|around|near|at|value|reading)\s*)*[:=]?\s*(\d+)\b/gi;
+// "PM2.5 of 60", "PM2.5 level of 60.5", "PM2.5 is 60.5"
+const PM25_MENTION =
+  /\bpm\s*2\.?5\s*(?:(?:of|is|level|levels|was|around|near|at|value|reading|concentration)\s*)*[:=]?\s*(\d+(?:\.\d+)?)\b/gi;
+// "PM10 of 120", "PM10 level of 160"
+const PM10_MENTION =
+  /\bpm\s*10\s*(?:(?:of|is|level|levels|was|around|near|at|value|reading|concentration)\s*)*[:=]?\s*(\d+(?:\.\d+)?)\b/gi;
+
+const BANNED_UNIT_WORDS =
+  /\b(?:percent|per\s+cent|kilogram|kg|litre|liter|times\s+(?:more|less))\b|fold\b|%/i;
+const LITRE_ABBREVIATION = /\s\d+\s*L\b/;
+const STANDALONE_NUMBER = /\b(\d+(?:\.\d+)?)\b/g;
+const FOUR_DIGIT_YEAR = /^\d{4}$/;
+
+interface GuardReading {
+  aqi: number;
+  pm25: number;
+  pm10: number | null;
+  distanceKm?: number;
 }
 
-export function validateSwap(swap: any): swap is Swap {
-  if (!swap || typeof swap !== 'object') return false;
-  if (typeof swap.title !== 'string' || swap.title.trim().length === 0) return false;
-  if (swap.title.length > 90) return false;
-  if (typeof swap.why !== 'string' || swap.why.trim().length === 0) return false;
-  if (swap.why.length > 160) return false;
-  if (typeof swap.impact !== 'string' || swap.impact.trim().length === 0) return false;
-  if (swap.impact.length > 160) return false;
-  return true;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
 }
 
-export function validatePlanSchema(data: any): Plan | null {
-  if (!data || typeof data !== 'object') return null;
-  if (typeof data.summary !== 'string' || data.summary.trim().length === 0) return null;
+function isBoundedText(value: unknown, maxLength: number): value is string {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
+}
 
-  // morning, afternoon, evening: 2 to 3 actions each
-  if (!Array.isArray(data.morning) || data.morning.length < 2 || data.morning.length > 3) return null;
-  if (!data.morning.every(validateAction)) return null;
+export function validateAction(action: unknown): action is PlanAction {
+  return (
+    isRecord(action) &&
+    isBoundedText(action.title, MAX_TITLE_LENGTH) &&
+    isBoundedText(action.why, MAX_TEXT_LENGTH)
+  );
+}
 
-  if (!Array.isArray(data.afternoon) || data.afternoon.length < 2 || data.afternoon.length > 3) return null;
-  if (!data.afternoon.every(validateAction)) return null;
+export function validateSwap(swap: unknown): swap is Swap {
+  return (
+    isRecord(swap) &&
+    isBoundedText(swap.title, MAX_TITLE_LENGTH) &&
+    isBoundedText(swap.why, MAX_TEXT_LENGTH) &&
+    isBoundedText(swap.impact, MAX_TEXT_LENGTH)
+  );
+}
 
-  if (!Array.isArray(data.evening) || data.evening.length < 2 || data.evening.length > 3) return null;
-  if (!data.evening.every(validateAction)) return null;
+function isActionList(value: unknown, min: number, max: number): value is PlanAction[] {
+  return (
+    Array.isArray(value) &&
+    value.length >= min &&
+    value.length <= max &&
+    value.every(validateAction)
+  );
+}
 
-  // indoor: exactly 3 actions
-  if (!Array.isArray(data.indoor) || data.indoor.length !== 3) return null;
-  if (!data.indoor.every(validateAction)) return null;
+function isSwapList(value: unknown): value is Swap[] {
+  return Array.isArray(value) && value.length === SWAP_COUNT && value.every(validateSwap);
+}
 
-  // swaps: exactly 3 swaps
-  if (!Array.isArray(data.swaps) || data.swaps.length !== 3) return null;
-  if (!data.swaps.every(validateSwap)) return null;
+export function validatePlanSchema(data: unknown): Plan | null {
+  if (!isRecord(data)) return null;
+
+  const { summary, morning, afternoon, evening, indoor, swaps, safetyNote } = data;
+
+  if (typeof summary !== 'string' || summary.trim().length === 0) return null;
+  if (!isActionList(morning, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS)) return null;
+  if (!isActionList(afternoon, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS)) return null;
+  if (!isActionList(evening, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS)) return null;
+  if (!isActionList(indoor, INDOOR_TIP_COUNT, INDOOR_TIP_COUNT)) return null;
+  if (!isSwapList(swaps)) return null;
 
   // safetyNote: string or null
-  let safetyNote: string | null = null;
-  if (data.safetyNote !== null && data.safetyNote !== undefined) {
-    if (typeof data.safetyNote !== 'string') return null;
-    safetyNote = data.safetyNote;
+  if (safetyNote !== null && safetyNote !== undefined && typeof safetyNote !== 'string') {
+    return null;
   }
 
   return {
-    summary: data.summary,
-    morning: data.morning,
-    afternoon: data.afternoon,
-    evening: data.evening,
-    indoor: data.indoor,
-    swaps: data.swaps,
-    safetyNote,
+    summary,
+    morning,
+    afternoon,
+    evening,
+    indoor,
+    swaps,
+    safetyNote: typeof safetyNote === 'string' ? safetyNote : null,
   };
 }
 
-export function checkAqiPmHallucinations(
-  plan: Plan,
-  reading: { aqi: number; pm25: number; pm10: number | null },
-): boolean {
-  // Collect all text from the plan into an array
-  const textSnippets: string[] = [
+function collectPlanText(plan: Plan): string {
+  return [
     plan.summary,
     ...plan.morning.flatMap((a) => [a.title, a.why]),
     ...plan.afternoon.flatMap((a) => [a.title, a.why]),
@@ -73,45 +109,34 @@ export function checkAqiPmHallucinations(
     ...plan.indoor.flatMap((a) => [a.title, a.why]),
     ...plan.swaps.flatMap((s) => [s.title, s.why, s.impact]),
     plan.safetyNote || '',
-  ];
+  ].join(' ');
+}
 
-  const fullText = textSnippets.join(' ');
-
-  // 1. Detect any AQI mentions: e.g. "AQI 150", "AQI of 150", "AQI level of 150", "AQI is 150"
-  const aqiRegex = /\b(?:aqi|air quality index)\s*(?:(?:of|is|level|levels|was|around|near|at|value|reading)\s*)*[:=]?\s*(\d+)\b/gi;
-  let match: RegExpExecArray | null;
-
-  while ((match = aqiRegex.exec(fullText)) !== null) {
-    const val = parseInt(match[1], 10);
-    // If mentioned AQI differs from actual reading by more than 1 (allowing rounding), reject
-    if (Math.abs(val - reading.aqi) > 1 && Math.abs(val - Math.round(reading.aqi)) > 1) {
-      return false;
+/**
+ * True if the text quotes a value for this measurement that differs from the real one.
+ * When the real value is unavailable (null), any quoted value is a hallucination.
+ */
+function hasMismatchedMention(text: string, pattern: RegExp, actual: number | null): boolean {
+  for (const match of text.matchAll(pattern)) {
+    if (actual === null) return true;
+    const quoted = parseFloat(match[1]);
+    if (
+      Math.abs(quoted - actual) > MENTION_TOLERANCE &&
+      Math.abs(quoted - Math.round(actual)) > MENTION_TOLERANCE
+    ) {
+      return true;
     }
   }
+  return false;
+}
 
-  // 2. Detect any PM2.5 mentions: e.g. "PM2.5 of 60", "PM2.5 level of 60.5", "PM2.5 is 60.5"
-  const pm25Regex = /\bpm\s*2\.?5\s*(?:(?:of|is|level|levels|was|around|near|at|value|reading|concentration)\s*)*[:=]?\s*(\d+(?:\.\d+)?)\b/gi;
-  while ((match = pm25Regex.exec(fullText)) !== null) {
-    const val = parseFloat(match[1]);
-    if (Math.abs(val - reading.pm25) > 1 && Math.abs(val - Math.round(reading.pm25)) > 1) {
-      return false;
-    }
-  }
-
-  // 3. Detect any PM10 mentions: e.g. "PM10 of 120", "PM10 level of 160"
-  const pm10Regex = /\bpm\s*10\s*(?:(?:of|is|level|levels|was|around|near|at|value|reading|concentration)\s*)*[:=]?\s*(\d+(?:\.\d+)?)\b/gi;
-  while ((match = pm10Regex.exec(fullText)) !== null) {
-    const val = parseFloat(match[1]);
-    if (reading.pm10 === null) {
-      // If PM10 was unavailable, mentioning a specific PM10 concentration is a hallucination
-      return false;
-    }
-    if (Math.abs(val - reading.pm10) > 1 && Math.abs(val - Math.round(reading.pm10)) > 1) {
-      return false;
-    }
-  }
-
-  return true;
+export function checkAqiPmHallucinations(plan: Plan, reading: GuardReading): boolean {
+  const text = collectPlanText(plan);
+  return (
+    !hasMismatchedMention(text, AQI_MENTION, reading.aqi) &&
+    !hasMismatchedMention(text, PM25_MENTION, reading.pm25) &&
+    !hasMismatchedMention(text, PM10_MENTION, reading.pm10)
+  );
 }
 
 /**
@@ -120,36 +145,17 @@ export function checkAqiPmHallucinations(
  * that are NOT one of the permitted provided values.
  *
  * Permitted numbers: the provided AQI, PM2.5, PM10 (when non-null),
- * station distance, and hour-of-day figures (0–23).
+ * station distance, and hour-of-day figures (0-23).
  */
-export function checkInventedNumbers(
-  plan: Plan,
-  reading: { aqi: number; pm25: number; pm10: number | null; distanceKm?: number },
-): boolean {
-  const textSnippets: string[] = [
-    plan.summary,
-    ...plan.morning.flatMap((a) => [a.title, a.why]),
-    ...plan.afternoon.flatMap((a) => [a.title, a.why]),
-    ...plan.evening.flatMap((a) => [a.title, a.why]),
-    ...plan.indoor.flatMap((a) => [a.title, a.why]),
-    ...plan.swaps.flatMap((s) => [s.title, s.why, s.impact]),
-    plan.safetyNote || '',
-  ];
-  const fullText = textSnippets.join(' ');
+export function checkInventedNumbers(plan: Plan, reading: GuardReading): boolean {
+  const text = collectPlanText(plan);
 
-  // 1. Reject banned unit/ratio words
-  const bannedWords =
-    /\b(?:percent|per\s+cent|kilogram|kg|litre|liter|times\s+(?:more|less))\b|fold\b|%/gi;
-  if (bannedWords.test(fullText)) return false;
+  if (BANNED_UNIT_WORDS.test(text)) return false;
+  if (LITRE_ABBREVIATION.test(text)) return false;
 
-  // Standalone " L " as a litre abbreviation (space-bounded, uppercase)
-  if (/\s\d+\s*L\b/.test(fullText)) return false;
-
-  // 2. Collect the set of permitted numeric values
   const permitted = new Set<number>([
     Math.round(reading.aqi),
     Math.round(reading.pm25),
-    // Allow fractional PM2.5 too
     reading.pm25,
   ]);
   if (reading.pm10 !== null) {
@@ -160,31 +166,20 @@ export function checkInventedNumbers(
     permitted.add(reading.distanceKm);
     permitted.add(Math.round(reading.distanceKm));
   }
-  // Hours 0–23 are always permitted
-  for (let h = 0; h <= 23; h++) permitted.add(h);
+  for (let hour = 0; hour <= 23; hour++) permitted.add(hour);
 
-  // 3. Find all standalone numbers in the text; reject any not in permitted set.
-  // We skip numbers that look like years (4-digit ≥ 2000) or ordinals.
-  const numRegex = /\b(\d+(?:\.\d+)?)\b/g;
-  let m: RegExpExecArray | null;
-  while ((m = numRegex.exec(fullText)) !== null) {
-    const raw = m[1];
-    const val = parseFloat(raw);
-    // Allow 4-digit years
-    if (/^\d{4}$/.test(raw) && val >= 2000) continue;
-    // Allow numbers in permitted set (with small floating-point tolerance)
-    if ([...permitted].some((p) => Math.abs(p - val) < 0.6)) continue;
-    // Any other standalone number is forbidden
+  for (const match of text.matchAll(STANDALONE_NUMBER)) {
+    const raw = match[1];
+    const value = parseFloat(raw);
+    if (FOUR_DIGIT_YEAR.test(raw) && value >= 2000) continue;
+    if ([...permitted].some((p) => Math.abs(p - value) < PERMITTED_NUMBER_TOLERANCE)) continue;
     return false;
   }
 
   return true;
 }
 
-export function validateAndGuardPlan(
-  data: any,
-  reading: { aqi: number; pm25: number; pm10: number | null; distanceKm?: number },
-): Plan | null {
+export function validateAndGuardPlan(data: unknown, reading: GuardReading): Plan | null {
   const parsed = validatePlanSchema(data);
   if (!parsed) return null;
 

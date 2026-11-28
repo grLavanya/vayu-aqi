@@ -99,7 +99,8 @@ function latestFreshValue(
       typeof m.parameter === 'string' ? m.parameter : m.parameter?.name,
     );
     const matches = (sensorId ? sensorIds.has(sensorId) : false) || paramName === paramKey;
-    if (!matches || typeof m.value !== 'number') continue;
+    // A PM reading of 0 or below is a sensor fault, not clean air: skip it.
+    if (!matches || typeof m.value !== 'number' || m.value <= 0) continue;
 
     const timeMs = dateToMs(m.datetime) || dateToMs(m.period?.datetimeTo);
     if (timeMs <= 0 || now - timeMs > MAX_READING_AGE_MS) continue;

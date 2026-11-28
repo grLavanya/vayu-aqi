@@ -49,6 +49,17 @@ describe('API /api/plan handler', () => {
     };
   }
 
+  /** Shape of a successful Gemini generateContent response carrying `plan`. */
+  function geminiResponse(plan: unknown) {
+    return {
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(plan) }] } }],
+        }),
+    };
+  }
+
   const baseReading = {
     aqi: 180,
     pm25: 75.0,
@@ -61,6 +72,46 @@ describe('API /api/plan handler', () => {
 
   const baseProfile = {
     chips: ['youngChildren'],
+  };
+
+  /** A plan that passes the guard for baseReading (AQI 180, no invented numbers). */
+  const validGeminiPlan = {
+    summary: 'Air is heavy today in Delhi.',
+    morning: [
+      { title: 'You could delay morning runs', why: 'Air quality index is 180.' },
+      { title: 'Keep windows closed', why: 'Prevents outdoor particles coming inside.' },
+    ],
+    afternoon: [
+      { title: 'A lighter choice indoors', why: 'Particles linger in heavy outdoor air.' },
+      { title: 'Stay hydrated', why: 'Keeps airways moist and comfortable.' },
+    ],
+    evening: [
+      { title: 'Consider indoor board games', why: 'Evening traffic adds fresh particles to the air.' },
+      { title: 'Air purifier in bedroom', why: 'Circulates clean air before bedtime.' },
+    ],
+    indoor: [
+      { title: 'Keep doors sealed', why: 'Reduces draft carrying outdoor particles inside.' },
+      { title: 'Wet mop floors', why: 'Gathers settled dust instead of lifting it.' },
+      { title: 'Run air cleaner', why: 'Filters fine particles from room air.' },
+    ],
+    swaps: [
+      {
+        title: 'Metro instead of auto rickshaw',
+        why: 'Enclosed cabin keeps you away from direct roadside exhaust.',
+        impact: 'Fewer exhaust particles in your breathing zone during the ride.',
+      },
+      {
+        title: 'Indoor yoga instead of outdoor run',
+        why: 'Deep breathing outdoors in heavy air draws in more particles.',
+        impact: 'Activity continues with noticeably less particle intake.',
+      },
+      {
+        title: 'Damp mop instead of dry broom',
+        why: 'Dry sweeping resuspends settled dust back into the breathing zone.',
+        impact: 'Dust stays trapped in the cloth rather than floating back up.',
+      },
+    ],
+    safetyNote: null,
   };
 
   it('rejects non-POST methods with 405', async () => {
@@ -139,13 +190,7 @@ describe('API /api/plan handler', () => {
     };
 
     process.env.GEMINI_API_KEY = 'test_key';
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          candidates: [{ content: { parts: [{ text: JSON.stringify(mockPlan) }] } }],
-        }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(geminiResponse(mockPlan));
 
     const { req: req1, res: res1, getStatus: getStatus1 } = createMockReqRes('POST', {
       reading: { ...baseReading, pm10: null },
@@ -218,52 +263,7 @@ describe('API /api/plan handler', () => {
 
   it('caches Gemini plan and returns cacheHit: true on second request without invoking fetch again', async () => {
     process.env.GEMINI_API_KEY = 'test_key';
-    const mockPlan = {
-      summary: 'Air is heavy today in Delhi.',
-      morning: [
-        { title: 'You could delay morning runs', why: 'Air quality index is 180.' },
-        { title: 'Keep windows closed', why: 'Prevents outdoor particles coming inside.' },
-      ],
-      afternoon: [
-        { title: 'A lighter choice indoors', why: 'Particles linger in heavy outdoor air.' },
-        { title: 'Stay hydrated', why: 'Keeps airways moist and comfortable.' },
-      ],
-      evening: [
-        { title: 'Consider indoor board games', why: 'Evening traffic adds fresh particles to the air.' },
-        { title: 'Air purifier in bedroom', why: 'Circulates clean air before bedtime.' },
-      ],
-      indoor: [
-        { title: 'Keep doors sealed', why: 'Reduces draft carrying outdoor particles inside.' },
-        { title: 'Wet mop floors', why: 'Gathers settled dust instead of lifting it.' },
-        { title: 'Run air cleaner', why: 'Filters fine particles from room air.' },
-      ],
-      swaps: [
-        {
-          title: 'Metro instead of auto rickshaw',
-          why: 'Enclosed cabin keeps you away from direct roadside exhaust.',
-          impact: 'Fewer exhaust particles in your breathing zone during the ride.',
-        },
-        {
-          title: 'Indoor yoga instead of outdoor run',
-          why: 'Deep breathing outdoors in heavy air draws in more particles.',
-          impact: 'Activity continues with noticeably less particle intake.',
-        },
-        {
-          title: 'Damp mop instead of dry broom',
-          why: 'Dry sweeping resuspends settled dust back into the breathing zone.',
-          impact: 'Dust stays trapped in the cloth rather than floating back up.',
-        },
-      ],
-      safetyNote: null,
-    };
-
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          candidates: [{ content: { parts: [{ text: JSON.stringify(mockPlan) }] } }],
-        }),
-    });
+    const fetchMock = vi.fn().mockResolvedValue(geminiResponse(validGeminiPlan));
     globalThis.fetch = fetchMock;
 
     const requestPayload = {
@@ -273,25 +273,50 @@ describe('API /api/plan handler', () => {
     };
 
     // First request - should call Gemini
-    const { req: req1, res: res1, getStatus: getStatus1, getBody: getBody1 } = createMockReqRes('POST', requestPayload);
-    await handler(req1, res1);
+    const first = createMockReqRes('POST', requestPayload);
+    await handler(first.req, first.res);
 
-    expect(getStatus1()).toBe(200);
+    expect(first.getStatus()).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(getBody1().planSource).toBe('gemini');
-    expect(getBody1().cacheHit).toBe(false);
+    expect(first.getBody().planSource).toBe('gemini');
+    expect(first.getBody().cacheHit).toBe(false);
 
-    // Second request with same station + band + chips + partOfDay - should hit cache
-    const { req: req2, res: res2, getStatus: getStatus2, getBody2 = getBody1 } = createMockReqRes('POST', requestPayload);
-    await handler(req2, res2);
+    // Second request with same station + band + chips + part of day - should hit the cache
+    const second = createMockReqRes('POST', requestPayload);
+    await handler(second.req, second.res);
 
-    expect(fetchMock).toHaveBeenCalledTimes(1); // Not called again!
-    const body2 = res2.json.mock ? res2.json.mock.calls[0][0] : undefined;
-    // Inspect via getBody
-    const cachedBody = createMockReqRes('POST', requestPayload);
-    await handler(cachedBody.req, cachedBody.res);
-    expect(cachedBody.getBody().cacheHit).toBe(true);
-    expect(cachedBody.getBody().summary).toBe(mockPlan.summary);
+    expect(fetchMock).toHaveBeenCalledTimes(1); // Gemini is not called again
+    expect(second.getBody().cacheHit).toBe(true);
+    expect(second.getBody().summary).toBe(validGeminiPlan.summary);
+  });
+
+  it('does not cache fallback plans, so a later request retries Gemini', async () => {
+    process.env.GEMINI_API_KEY = 'test_key';
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: () => Promise.resolve('Service Unavailable'),
+      })
+      .mockResolvedValueOnce(geminiResponse(validGeminiPlan));
+    globalThis.fetch = fetchMock;
+
+    const requestPayload = {
+      reading: baseReading,
+      profile: baseProfile,
+      localHour: 8,
+    };
+
+    const first = createMockReqRes('POST', requestPayload);
+    await handler(first.req, first.res);
+    expect(first.getBody().planSource).toBe('rules');
+
+    const second = createMockReqRes('POST', requestPayload);
+    await handler(second.req, second.res);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(second.getBody().planSource).toBe('gemini');
+    expect(second.getBody().cacheHit).toBe(false);
   });
 
   it('falls back to rulePlan when Gemini returns an error or non-200 status', async () => {
@@ -333,13 +358,7 @@ describe('API /api/plan handler', () => {
       safetyNote: null,
     };
 
-    globalThis.fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: () =>
-        Promise.resolve({
-          candidates: [{ content: { parts: [{ text: JSON.stringify(hallucinatedPlan) }] } }],
-        }),
-    });
+    globalThis.fetch = vi.fn().mockResolvedValue(geminiResponse(hallucinatedPlan));
 
     const { req, res, getStatus, getBody } = createMockReqRes('POST', {
       reading: baseReading,
