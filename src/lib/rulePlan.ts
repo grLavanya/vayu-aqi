@@ -163,7 +163,7 @@ const INDOOR: PlanAction[] = [
     why: 'Cooking, especially frying, is one of the biggest short-term sources of indoor particles.',
   },
   {
-    title: 'You could keep the purifier on in the room where the family spends the most time.',
+    title: 'If you have a purifier, you could keep it on in the room where the family spends the most time.',
     why: 'A purifier cleans the room it is placed in far better than an entire house.',
   },
 ];
@@ -180,9 +180,9 @@ const SUMMARIES: Record<Mood, string> = {
 /** Swaps for a household with a daily commuter. */
 const COMMUTER_SWAPS: Swap[] = [
   {
-    title: 'You could try the metro or bus instead of your two-wheeler today.',
-    why: 'An enclosed vehicle cabin keeps you away from direct roadside exhaust during the ride.',
-    impact: 'Fewer exhaust particles in your breathing zone during peak traffic.',
+    title: 'You could try the metro or bus for your commute today, if that is an option.',
+    why: 'Shared transit puts fewer vehicles on the road, and fewer exhaust plumes along busy routes.',
+    impact: 'Less vehicle exhaust added to the air along your route.',
   },
   {
     title: 'If you drive, switching the engine off while waiting avoids roadside idling.',
@@ -205,7 +205,7 @@ const PURIFIER_SWAPS: Swap[] = [
   },
   {
     title: 'You could swap an aerosol spray for a damp cloth or liquid cleaner.',
-    why: 'Aerosol propellants add fine droplets directly to indoor air, increasing the purifier\'s load.',
+    why: "Aerosol propellants add fine droplets directly to indoor air, increasing the purifier's load.",
     impact: 'Less chemical mist in the air for the purifier to process.',
   },
   {
@@ -228,9 +228,9 @@ const CHILDREN_SWAPS: Swap[] = [
     impact: 'Less resuspended dust in the air at floor height where children play.',
   },
   {
-    title: 'If it suits your day, running the kitchen chimney during cooking keeps the air calmer.',
-    why: 'Cooking smoke and fumes settle quickly in living spaces and are especially noticeable for children.',
-    impact: 'Cooking smoke clears faster instead of lingering in the room.',
+    title: 'You could choose steaming or boiling over frying today.',
+    why: 'Frying releases more smoke and oil droplets into the kitchen air than steaming or boiling.',
+    impact: 'Less cooking smoke lingering in rooms where children spend time.',
   },
 ];
 
@@ -285,9 +285,9 @@ const GENERAL_SWAPS: Swap[] = [
     impact: 'Settled dust stays in the cloth rather than floating back into room air.',
   },
   {
-    title: 'You could run the kitchen chimney or open a window above the stove while cooking.',
-    why: 'Cooking, especially frying, is one of the largest short-term indoor particle sources.',
-    impact: 'Cooking fumes clear from the living space faster instead of dispersing indoors.',
+    title: 'You could cook with lids on pots instead of leaving them open.',
+    why: 'Lids keep steam and cooking particles in the pot instead of the kitchen air.',
+    impact: 'Fewer cooking particles drifting into the living space.',
   },
 ];
 
@@ -348,8 +348,8 @@ export function generateRulePlan(input: RulePlanInput): Plan {
 
   if (chipSet.has('dailyCommuter')) {
     evening.push({
-      title: 'If you commute, you might pick metro or bus over a two-wheeler ride today.',
-      why: 'Closing yourself off from roadside air cuts down the exhaust you breathe directly.',
+      title: 'If it suits your day, you could take the metro or bus on your commute home this evening.',
+      why: 'Shared transit puts fewer vehicles on the road during the evening rush, when exhaust adds to the air.',
     });
   }
 

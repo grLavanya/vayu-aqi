@@ -69,7 +69,7 @@ Model: `gemini-3.1-flash-lite` by default (`GEMINI_MODEL` overrides). The API ke
    - PM2.5 and PM10 are only combined from the same station. If PM10 is missing or stale, the AQI uses PM2.5 alone.
    - Shown as "estimated from the latest PM2.5/PM10 reading".
 5. **Plan generation (`api/plan.ts`)**
-   - Calls Gemini server-side, validates with `planGuard`, falls back to `rulePlan`, and keeps a server-side cache.
+   - Calls Gemini server-side (up to 3 short attempts on timeouts, rate limits, server errors or invalid output), validates with `planGuard`, falls back to `rulePlan`, and caches only Gemini plans server-side.
    - The client caches plans for 30 minutes and debounces requests (800 ms).
 6. **First load**
    - A calm empty state ("Choose your city or use your location to see today's air"). Location search autocompletes with Open-Meteo geocoding restricted to India.
@@ -78,10 +78,13 @@ Model: `gemini-3.1-flash-lite` by default (`GEMINI_MODEL` overrides). The API ke
 ```
 api/
   aqi.ts          Live AQI proxy (OpenAQ -> Open-Meteo), CPCB AQI
-  plan.ts         Gemini plan generation, guard, fallback, server cache
+  plan.ts         Gemini plan generation with retry, guard, fallback, server cache
 src/
+  components/     UI: reading card, plan sheet, indoor/swaps cards, haze background
+  hooks/          useAqiReading, usePlan, useMoodTheme
   lib/
     cpcbAqi.ts    CPCB sub-index and AQI maths
+    geo.ts, errors.ts, aqiTypes.ts, planCacheKey.ts   Shared helpers and types
     mood.ts       AQI to band/mood
     rulePlan.ts   Rule-based fallback plan and Plan types
     planGuard.ts  Validates AI output
@@ -94,7 +97,7 @@ src/
 
 ## Environment variables
 
-Create `.env.local` in the project root (git-ignored):
+Copy `.env.example` to `.env.local` in the project root (git-ignored) and fill in your own keys:
 
 | Variable | Description | Required? |
 |---|---|---|
