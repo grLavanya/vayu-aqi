@@ -1,7 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { moodFromAqi, moodInfo } from '../src/lib/mood.js';
 import { generateRulePlan, type Plan } from '../src/lib/rulePlan.js';
-import { validateAndGuardPlan } from '../src/lib/planGuard.js';
+import { guardPlan } from '../src/lib/planGuard.js';
 import { getPlanCacheKey } from '../src/lib/planCacheKey.js';
 import { getErrorMessage } from '../src/lib/errors.js';
 import {
@@ -21,9 +21,13 @@ const VALID_CHIPS = new Set([
 ]);
 
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
-const GEMINI_TIMEOUT_MS = 15000;
+/** Per attempt, covering the response body as well as the headers. */
+const GEMINI_TIMEOUT_MS = 10000;
+/** One retry keeps the worst case near 20 s before the rules fallback appears. */
+const MAX_GEMINI_ATTEMPTS = 2;
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
+const ERROR_BODY_LOG_CHARS = 300;
 
 const MAX_AQI = 500;
 const MAX_PM25 = 1000;
@@ -161,8 +165,24 @@ interface GeminiResponse {
   candidates?: { content?: { parts?: { text?: string }[] } }[];
 }
 
-/** Ask Gemini for a plan, then run it through the guard. Throws on any failure. */
-async function generateGeminiPlan(
+/** A failed Gemini attempt; `retryable` says whether another attempt could succeed. */
+class GeminiAttemptError extends Error {
+  retryable: boolean;
+
+  constructor(message: string, retryable: boolean) {
+    super(message);
+    this.name = 'GeminiAttemptError';
+    this.retryable = retryable;
+  }
+}
+
+/** Rate limits and server errors are worth retrying; other 4xx mean the request itself is wrong. */
+function isRetryableStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+/** One Gemini call plus the guard. Throws on any failure. */
+async function requestGeminiPlan(
   input: PlanRequest,
   apiKey: string,
   model: string,
@@ -180,9 +200,8 @@ async function generateGeminiPlan(
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
 
-  let geminiRes: Response;
   try {
-    geminiRes = await fetch(`${GEMINI_BASE_URL}/${model}:generateContent?key=${apiKey}`, {
+    const geminiRes = await fetch(`${GEMINI_BASE_URL}/${model}:generateContent?key=${apiKey}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
@@ -197,38 +216,75 @@ async function generateGeminiPlan(
         },
       }),
     });
+
+    if (!geminiRes.ok) {
+      const body = await geminiRes.text();
+      console.warn(
+        `[api/plan] Gemini API returned status ${geminiRes.status}: ${body.slice(0, ERROR_BODY_LOG_CHARS)}`,
+      );
+      throw new GeminiAttemptError(
+        `Gemini status ${geminiRes.status}`,
+        isRetryableStatus(geminiRes.status),
+      );
+    }
+
+    // The timer stays armed while the body is read, so a stalled body is aborted too.
+    const data = (await geminiRes.json()) as GeminiResponse;
+    const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!rawText) {
+      throw new GeminiAttemptError('Empty response from Gemini', true);
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new GeminiAttemptError('Gemini returned invalid or truncated JSON', true);
+    }
+
+    // Guard: schema validation and numeric hallucination check.
+    const guarded = guardPlan(parsed, {
+      aqi: reading.aqi,
+      pm25: reading.pm25,
+      pm10: reading.pm10,
+      distanceKm: reading.distanceKm,
+    });
+    if (!guarded.ok) {
+      throw new GeminiAttemptError(`Guard validation failed (${guarded.reason})`, true);
+    }
+
+    return { ...guarded.plan, planSource: 'gemini', model, cacheHit: false };
   } finally {
     clearTimeout(timeoutId);
   }
+}
 
-  if (!geminiRes.ok) {
-    console.warn(
-      `[api/plan] Gemini API returned status ${geminiRes.status}: ${await geminiRes.text()}`,
-    );
-    throw new Error(`Gemini status ${geminiRes.status}`);
+/** Ask Gemini for a plan, retrying once on transient failures. Throws the last error. */
+async function generateGeminiPlan(
+  input: PlanRequest,
+  apiKey: string,
+  model: string,
+): Promise<Plan> {
+  let lastError: unknown;
+
+  for (let attempt = 1; attempt <= MAX_GEMINI_ATTEMPTS; attempt++) {
+    const startedAt = Date.now();
+    try {
+      const plan = await requestGeminiPlan(input, apiKey, model);
+      console.info(`[api/plan] Gemini attempt ${attempt} succeeded in ${Date.now() - startedAt} ms`);
+      return plan;
+    } catch (err) {
+      lastError = err;
+      console.warn(
+        `[api/plan] Gemini attempt ${attempt}/${MAX_GEMINI_ATTEMPTS} failed after ${Date.now() - startedAt} ms (${getErrorMessage(err, 'unknown')})`,
+      );
+      // Aborts, network errors and bad output are retried; only a definite 4xx is not.
+      const retryable = !(err instanceof GeminiAttemptError) || err.retryable;
+      if (!retryable) break;
+    }
   }
 
-  const data = (await geminiRes.json()) as GeminiResponse;
-  const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawText) {
-    throw new Error('Empty response from Gemini');
-  }
-
-  // Guard: schema validation and numeric hallucination check.
-  const guardedPlan = validateAndGuardPlan(JSON.parse(rawText), {
-    aqi: reading.aqi,
-    pm25: reading.pm25,
-    pm10: reading.pm10,
-    distanceKm: reading.distanceKm,
-  });
-  if (!guardedPlan) {
-    console.warn(
-      '[api/plan] Plan failed guard validation (schema or AQI/PM mismatch). Falling back to rules.',
-    );
-    throw new Error('Guard validation failed');
-  }
-
-  return { ...guardedPlan, planSource: 'gemini', model, cacheHit: false };
+  throw lastError;
 }
 
 export default async function handler(req: VercelRequest, res: VercelResponse) {

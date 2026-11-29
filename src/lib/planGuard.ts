@@ -10,6 +10,7 @@ const SWAP_COUNT = 3;
 const MENTION_TOLERANCE = 1;
 /** Floating-point tolerance when matching standalone numbers to permitted values. */
 const PERMITTED_NUMBER_TOLERANCE = 0.6;
+const CONTEXT_CHARS = 15;
 
 // "AQI 150", "AQI of 150", "AQI level of 150", "AQI is 150"
 const AQI_MENTION =
@@ -27,6 +28,14 @@ const LITRE_ABBREVIATION = /\s\d+\s*L\b/;
 const STANDALONE_NUMBER = /\b(\d+(?:\.\d+)?)\b/g;
 const FOUR_DIGIT_YEAR = /^\d{4}$/;
 
+type FieldSpec = readonly [field: string, maxLength: number];
+
+const ACTION_FIELDS: readonly FieldSpec[] = [
+  ['title', MAX_TITLE_LENGTH],
+  ['why', MAX_TEXT_LENGTH],
+];
+const SWAP_FIELDS: readonly FieldSpec[] = [...ACTION_FIELDS, ['impact', MAX_TEXT_LENGTH]];
+
 interface GuardReading {
   aqi: number;
   pm25: number;
@@ -34,68 +43,93 @@ interface GuardReading {
   distanceKm?: number;
 }
 
+export type GuardResult = { ok: true; plan: Plan } | { ok: false; reason: string };
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
 }
 
-function isBoundedText(value: unknown, maxLength: number): value is string {
-  return typeof value === 'string' && value.trim().length > 0 && value.length <= maxLength;
+/** Describe why a text field is invalid, or null when it is fine. */
+function textProblem(value: unknown, maxLength: number): string | null {
+  if (typeof value !== 'string' || value.trim().length === 0) return 'missing or empty';
+  if (value.length > maxLength) return `too long (${value.length} > ${maxLength})`;
+  return null;
+}
+
+function fieldProblem(item: unknown, fields: readonly FieldSpec[]): string | null {
+  if (!isRecord(item)) return 'is not an object';
+  for (const [field, maxLength] of fields) {
+    const problem = textProblem(item[field], maxLength);
+    if (problem) return `${field} ${problem}`;
+  }
+  return null;
+}
+
+function listProblem(
+  name: string,
+  value: unknown,
+  min: number,
+  max: number,
+  fields: readonly FieldSpec[],
+): string | null {
+  if (!Array.isArray(value)) return `${name} is not a list`;
+  if (value.length < min || value.length > max) {
+    return `${name} has ${value.length} items, expected ${min}-${max}`;
+  }
+  for (let index = 0; index < value.length; index++) {
+    const problem = fieldProblem(value[index], fields);
+    if (problem) return `${name}[${index}] ${problem}`;
+  }
+  return null;
 }
 
 export function validateAction(action: unknown): action is PlanAction {
-  return (
-    isRecord(action) &&
-    isBoundedText(action.title, MAX_TITLE_LENGTH) &&
-    isBoundedText(action.why, MAX_TEXT_LENGTH)
-  );
+  return fieldProblem(action, ACTION_FIELDS) === null;
 }
 
 export function validateSwap(swap: unknown): swap is Swap {
-  return (
-    isRecord(swap) &&
-    isBoundedText(swap.title, MAX_TITLE_LENGTH) &&
-    isBoundedText(swap.why, MAX_TEXT_LENGTH) &&
-    isBoundedText(swap.impact, MAX_TEXT_LENGTH)
-  );
+  return fieldProblem(swap, SWAP_FIELDS) === null;
 }
 
-function isActionList(value: unknown, min: number, max: number): value is PlanAction[] {
-  return (
-    Array.isArray(value) &&
-    value.length >= min &&
-    value.length <= max &&
-    value.every(validateAction)
-  );
-}
-
-function isSwapList(value: unknown): value is Swap[] {
-  return Array.isArray(value) && value.length === SWAP_COUNT && value.every(validateSwap);
-}
-
-export function validatePlanSchema(data: unknown): Plan | null {
-  if (!isRecord(data)) return null;
+/** First structural problem in the model's JSON, or null when it matches the schema. */
+function findSchemaProblem(data: unknown): string | null {
+  if (!isRecord(data)) return 'plan is not an object';
 
   const { summary, morning, afternoon, evening, indoor, swaps, safetyNote } = data;
 
-  if (typeof summary !== 'string' || summary.trim().length === 0) return null;
-  if (!isActionList(morning, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS)) return null;
-  if (!isActionList(afternoon, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS)) return null;
-  if (!isActionList(evening, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS)) return null;
-  if (!isActionList(indoor, INDOOR_TIP_COUNT, INDOOR_TIP_COUNT)) return null;
-  if (!isSwapList(swaps)) return null;
-
-  // safetyNote: string or null
-  if (safetyNote !== null && safetyNote !== undefined && typeof safetyNote !== 'string') {
-    return null;
+  if (typeof summary !== 'string' || summary.trim().length === 0) {
+    return 'summary missing or empty';
   }
+  const safetyNoteProblem =
+    safetyNote !== null && safetyNote !== undefined && typeof safetyNote !== 'string'
+      ? 'safetyNote must be text or null'
+      : null;
+
+  return (
+    listProblem('morning', morning, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS, ACTION_FIELDS) ??
+    listProblem('afternoon', afternoon, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS, ACTION_FIELDS) ??
+    listProblem('evening', evening, MIN_DAY_ACTIONS, MAX_DAY_ACTIONS, ACTION_FIELDS) ??
+    listProblem('indoor', indoor, INDOOR_TIP_COUNT, INDOOR_TIP_COUNT, ACTION_FIELDS) ??
+    listProblem('swaps', swaps, SWAP_COUNT, SWAP_COUNT, SWAP_FIELDS) ??
+    safetyNoteProblem
+  );
+}
+
+export function validatePlanSchema(data: unknown): Plan | null {
+  if (findSchemaProblem(data) !== null) return null;
+
+  const { summary, morning, afternoon, evening, indoor, swaps, safetyNote } = data as Record<
+    string,
+    unknown
+  >;
 
   return {
-    summary,
-    morning,
-    afternoon,
-    evening,
-    indoor,
-    swaps,
+    summary: summary as string,
+    morning: morning as PlanAction[],
+    afternoon: afternoon as PlanAction[],
+    evening: evening as PlanAction[],
+    indoor: indoor as PlanAction[],
+    swaps: swaps as Swap[],
     safetyNote: typeof safetyNote === 'string' ? safetyNote : null,
   };
 }
@@ -130,28 +164,42 @@ function hasMismatchedMention(text: string, pattern: RegExp, actual: number | nu
   return false;
 }
 
-export function checkAqiPmHallucinations(plan: Plan, reading: GuardReading): boolean {
+/** Name of the first measurement (AQI, PM2.5, PM10) quoted wrongly, or null when all match. */
+function findMismatchedMeasure(plan: Plan, reading: GuardReading): string | null {
   const text = collectPlanText(plan);
-  return (
-    !hasMismatchedMention(text, AQI_MENTION, reading.aqi) &&
-    !hasMismatchedMention(text, PM25_MENTION, reading.pm25) &&
-    !hasMismatchedMention(text, PM10_MENTION, reading.pm10)
-  );
+  const checks: ReadonlyArray<readonly [string, RegExp, number | null]> = [
+    ['AQI', AQI_MENTION, reading.aqi],
+    ['PM2.5', PM25_MENTION, reading.pm25],
+    ['PM10', PM10_MENTION, reading.pm10],
+  ];
+  const wrong = checks.find(([, pattern, actual]) => hasMismatchedMention(text, pattern, actual));
+  return wrong ? wrong[0] : null;
+}
+
+export function checkAqiPmHallucinations(plan: Plan, reading: GuardReading): boolean {
+  return findMismatchedMeasure(plan, reading) === null;
+}
+
+function snippetAround(text: string, index: number, length: number): string {
+  const start = Math.max(0, index - CONTEXT_CHARS);
+  return `…${text.slice(start, index + length + CONTEXT_CHARS)}…`;
 }
 
 /**
- * Reject any text that contains invented quantitative figures:
- * percentages, kg, litres, "times", "fold", or standalone numbers
- * that are NOT one of the permitted provided values.
+ * Describe the first invented quantitative figure in the plan, or null when there is none:
+ * percentages, kg, litres, "times", "fold", or standalone numbers that are NOT one of the
+ * permitted provided values.
  *
  * Permitted numbers: the provided AQI, PM2.5, PM10 (when non-null),
  * station distance, and hour-of-day figures (0-23).
  */
-export function checkInventedNumbers(plan: Plan, reading: GuardReading): boolean {
+function findInventedNumber(plan: Plan, reading: GuardReading): string | null {
   const text = collectPlanText(plan);
 
-  if (BANNED_UNIT_WORDS.test(text)) return false;
-  if (LITRE_ABBREVIATION.test(text)) return false;
+  const banned = text.match(BANNED_UNIT_WORDS);
+  if (banned) return `banned unit "${banned[0]}"`;
+  const litre = text.match(LITRE_ABBREVIATION);
+  if (litre) return `litre figure "${litre[0].trim()}"`;
 
   const permitted = new Set<number>([
     Math.round(reading.aqi),
@@ -173,18 +221,33 @@ export function checkInventedNumbers(plan: Plan, reading: GuardReading): boolean
     const value = parseFloat(raw);
     if (FOUR_DIGIT_YEAR.test(raw) && value >= 2000) continue;
     if ([...permitted].some((p) => Math.abs(p - value) < PERMITTED_NUMBER_TOLERANCE)) continue;
-    return false;
+    return `invented number "${raw}" near "${snippetAround(text, match.index ?? 0, raw.length)}"`;
   }
 
-  return true;
+  return null;
+}
+
+export function checkInventedNumbers(plan: Plan, reading: GuardReading): boolean {
+  return findInventedNumber(plan, reading) === null;
+}
+
+/** Validate the model's JSON and say exactly why it was rejected when it is. */
+export function guardPlan(data: unknown, reading: GuardReading): GuardResult {
+  const parsed = validatePlanSchema(data);
+  if (!parsed) {
+    return { ok: false, reason: `schema: ${findSchemaProblem(data) ?? 'invalid plan'}` };
+  }
+
+  const mismatched = findMismatchedMeasure(parsed, reading);
+  if (mismatched) return { ok: false, reason: `${mismatched} value does not match the reading` };
+
+  const invented = findInventedNumber(parsed, reading);
+  if (invented) return { ok: false, reason: invented };
+
+  return { ok: true, plan: parsed };
 }
 
 export function validateAndGuardPlan(data: unknown, reading: GuardReading): Plan | null {
-  const parsed = validatePlanSchema(data);
-  if (!parsed) return null;
-
-  if (!checkAqiPmHallucinations(parsed, reading)) return null;
-  if (!checkInventedNumbers(parsed, reading)) return null;
-
-  return parsed;
+  const result = guardPlan(data, reading);
+  return result.ok ? result.plan : null;
 }

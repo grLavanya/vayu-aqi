@@ -292,13 +292,16 @@ describe('API /api/plan handler', () => {
 
   it('does not cache fallback plans, so a later request retries Gemini', async () => {
     process.env.GEMINI_API_KEY = 'test_key';
+    const unavailable = {
+      ok: false,
+      status: 503,
+      text: () => Promise.resolve('Service Unavailable'),
+    };
+    // First request: both attempts fail. Second request: Gemini succeeds.
     const fetchMock = vi
       .fn()
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 503,
-        text: () => Promise.resolve('Service Unavailable'),
-      })
+      .mockResolvedValueOnce(unavailable)
+      .mockResolvedValueOnce(unavailable)
       .mockResolvedValueOnce(geminiResponse(validGeminiPlan));
     globalThis.fetch = fetchMock;
 
@@ -311,12 +314,36 @@ describe('API /api/plan handler', () => {
     const first = createMockReqRes('POST', requestPayload);
     await handler(first.req, first.res);
     expect(first.getBody().planSource).toBe('rules');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
     const second = createMockReqRes('POST', requestPayload);
     await handler(second.req, second.res);
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(second.getBody().planSource).toBe('gemini');
     expect(second.getBody().cacheHit).toBe(false);
+  });
+
+  it('retries once after a transient Gemini error and returns the Gemini plan', async () => {
+    process.env.GEMINI_API_KEY = 'test_key';
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 503,
+        text: () => Promise.resolve('Service Unavailable'),
+      })
+      .mockResolvedValueOnce(geminiResponse(validGeminiPlan));
+    globalThis.fetch = fetchMock;
+
+    const { req, res, getBody } = createMockReqRes('POST', {
+      reading: baseReading,
+      profile: baseProfile,
+      localHour: 9,
+    });
+    await handler(req, res);
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(getBody().planSource).toBe('gemini');
   });
 
   it('falls back to rulePlan when Gemini returns an error or non-200 status', async () => {
