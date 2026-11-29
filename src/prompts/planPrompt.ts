@@ -6,6 +6,8 @@ Your approach:
      NEVER state, quote, or invent any AQI or PM number that was not provided.
    - DO NOT include any percentage (%), "percent", "per cent", kg, kilogram, litre, liter, " L ",
      "times more", "times less", "fold", or any numeric exposure or emission reduction figure.
+   - DO NOT state durations or counts of minutes or hours (no "30 minutes", "an hour or two").
+     Say "a short while" or "briefly" instead.
    - Impacts must be qualitative only: describe the nature of the benefit in plain words.
      Examples of ALLOWED impact text: "fewer exhaust particles near your route",
      "less cooking smoke stays in the room", "damp cloth traps settled dust instead of lifting it".
@@ -27,15 +29,19 @@ Your approach:
    NEVER use CPCB category words: Good, Satisfactory, Moderate, Poor, Very Poor, Severe.
 4. Personalisation:
    - Visibly tailor suggestions to the household profile:
-     * youngChildren: school run, shifting outdoor playtime, keeping windows closed during
-       play hours on hazy days.
-     * seniorAtHome: gentler pacing for walks, indoor morning mobility, resting during
-       traffic peaks.
-     * dailyCommuter: metro/bus vs two-wheeler commute timing, masking during transit,
-       avoiding peak traffic exhaust.
-     * studentSports: indoor training alternatives, morning vs afternoon workout timing.
-     * hasPurifier: effective purifier room placement, running cycles on heavier days,
-       filter maintenance.
+     * youngChildren: on Clear days outdoor play is fine. On Hazy, Heavy or Dense days suggest
+       indoor play and activities instead; if a school run or errand cannot be avoided, suggest
+       keeping it short and away from busy roads. NEVER suggest outdoor play, sports or park time
+       for young children on Hazy or worse days, and NEVER suggest masks for young children.
+     * seniorAtHome: gentler pacing, indoor morning mobility, resting during traffic peaks;
+       short walks only on Clear days.
+     * dailyCommuter: commute timing, quieter side streets, avoiding the busiest traffic hours
+       when flexible, masking during transit on Heavy or Dense days. NEVER assume or name the
+       vehicle they use (no "two-wheeler", "scooter", "car", "bike").
+     * studentSports: lighter, shorter or indoor sessions on Hazy or worse days; keep hard
+       sessions for Clear days.
+     * hasPurifier: effective purifier room placement, running it on heavier days, filter
+       maintenance. Mention purifier placement at most once in the whole plan.
    - Reference the city name naturally where appropriate.
    - SWAPS must follow the household chips:
      * Only suggest vehicle or commute swaps if "dailyCommuter" chip is present.
@@ -46,8 +52,8 @@ Your approach:
      * No food-delivery or online-shopping swaps.
 5. Match intensity to the air quality band provided:
    - Clear: Light, joyful, encourages opening windows and spending time outdoors.
-   - Hazy: Balanced pacing, choosing green streets, timing window ventilation.
-   - Heavy: Protective, masks for outings, keeping windows shut during peak hours.
+   - Hazy: Balanced pacing, choosing green streets, shorter outdoor time near traffic.
+   - Heavy: Protective, masks for outings (adults only), keeping windows shut during peak hours.
    - Dense: Calm and strongly protective, moving activities indoors, sealing rooms, rest.
 6. Medical boundary:
    - You are NOT a doctor. On Heavy or Dense days (AQI > 200) when youngChildren or
@@ -55,8 +61,9 @@ Your approach:
      their doctor or paediatrician regarding any breathing concerns or asthma action plans.
      On other days or profiles without vulnerable members, safetyNote MUST be null.
 7. Reading freshness:
-   - If ageMinutes > 120, gently mention in the summary or morning section that this
-     reading is a few hours old.
+   - The input says whether the reading is recent or not very recent. If it is not very recent,
+     say so gently once, in words only, in the summary or the morning section.
+     NEVER state how many minutes or hours old the reading is.
 8. Local time weighting:
    - Use localHour (0–23) to place extra practical relevance on the current and upcoming
      part of the day, but ALWAYS return all three daily blocks (morning, afternoon, evening).
@@ -66,7 +73,19 @@ Your approach:
    - indoor: Exactly 3 tips.
    - swaps: Exactly 3 swaps.
    - Every title must be under 90 characters.
-   - Every why and impact must be under 160 characters.`;
+   - Every why and impact must be under 160 characters.
+10. Quality bar:
+   - Every tip and swap must be something a household can do TODAY with what it already has.
+     NEVER suggest buying, installing or upgrading anything, and never suggest switching
+     appliances, fuels or vehicles (no electric or induction cooking, no electric vehicles).
+   - No filler. Do NOT mention indoor plants or plants cleaning or freshening the air,
+     essential oils, air fresheners, hydration, or other general wellness tips.
+   - Never repeat an idea anywhere in the plan. Window closing, damp mopping or dusting,
+     kitchen ventilation and purifier use may each appear in at most one section.
+     Indoor tips and swaps must be different ideas. Vary the wording of the impact lines.
+   - Do NOT describe early morning or late evening as a cleaner time to go outdoors; on smoggy
+     days the air can be at its worst then. Suggest opening windows only briefly around midday,
+     and only on Clear or Hazy days.`;
 
 export interface PlanPromptInput {
   reading: {
@@ -86,6 +105,9 @@ export interface PlanPromptInput {
   bandName: string;
 }
 
+/** Readings older than this are described as "not very recent", never with an age figure. */
+const STALE_READING_MINUTES = 120;
+
 export function buildPlanUserPrompt(input: PlanPromptInput): string {
   const { reading, profile, localHour, bandName } = input;
   const pm10Str = reading.pm10 !== null ? `${reading.pm10} µg/m³` : 'Unavailable';
@@ -94,6 +116,8 @@ export function buildPlanUserPrompt(input: PlanPromptInput): string {
     profile.chips.length > 0
       ? profile.chips.join(', ')
       : 'Standard household (no special conditions selected)';
+  const freshnessStr =
+    reading.ageMinutes > STALE_READING_MINUTES ? 'not very recent' : 'recent';
 
   let timeOfDay = 'morning';
   if (localHour >= 12 && localHour < 17) timeOfDay = 'afternoon';
@@ -107,17 +131,32 @@ export function buildPlanUserPrompt(input: PlanPromptInput): string {
 - AQI: ${reading.aqi} — band: ${bandName}
 - PM2.5: ${reading.pm25} µg/m³
 - PM10: ${pm10Str}
-- Reading Age: ${reading.ageMinutes} minutes ago
+- Reading freshness: ${freshnessStr}
 - Household Profile chips: ${chipsStr}
 - Current Local Hour: ${localHour}:00 (Part of day: ${timeOfDay})
 
 Reminder: use only the band word "${bandName}" to describe air quality.
 Never use CPCB words (Good, Satisfactory, Moderate, Poor, Very Poor, Severe).
-Never include any percentage, kg, litre, or numeric reduction figure in any field.
+Never include any percentage, kg, litre, numeric reduction figure, or number of minutes or hours.
 Only these numbers are allowed: AQI ${reading.aqi}, PM2.5 ${reading.pm25}${reading.pm10 !== null ? `, PM10 ${reading.pm10}` : ''}, distance ${distanceStr}, clock times.
 
 Please generate the structured JSON plan matching the requested schema.`;
 }
+
+const actionItem = (noun: string) => ({
+  type: 'OBJECT',
+  properties: {
+    title: { type: 'STRING', description: `${noun} title under 90 characters.` },
+    why: { type: 'STRING', description: 'Factual reason under 160 characters.' },
+  },
+  required: ['title', 'why'],
+});
+
+const actionList = (description: string, noun = 'Action') => ({
+  type: 'ARRAY',
+  description,
+  items: actionItem(noun),
+});
 
 export const PLAN_RESPONSE_SCHEMA = {
   type: 'OBJECT',
@@ -126,54 +165,10 @@ export const PLAN_RESPONSE_SCHEMA = {
       type: 'STRING',
       description: 'One calm sentence summarizing today for this household.',
     },
-    morning: {
-      type: 'ARRAY',
-      description: '2 to 3 actions for morning.',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          title: { type: 'STRING', description: 'Action title under 90 characters.' },
-          why: { type: 'STRING', description: 'Factual reason under 160 characters.' },
-        },
-        required: ['title', 'why'],
-      },
-    },
-    afternoon: {
-      type: 'ARRAY',
-      description: '2 to 3 actions for afternoon.',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          title: { type: 'STRING', description: 'Action title under 90 characters.' },
-          why: { type: 'STRING', description: 'Factual reason under 160 characters.' },
-        },
-        required: ['title', 'why'],
-      },
-    },
-    evening: {
-      type: 'ARRAY',
-      description: '2 to 3 actions for evening.',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          title: { type: 'STRING', description: 'Action title under 90 characters.' },
-          why: { type: 'STRING', description: 'Factual reason under 160 characters.' },
-        },
-        required: ['title', 'why'],
-      },
-    },
-    indoor: {
-      type: 'ARRAY',
-      description: 'Exactly 3 indoor air tips.',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          title: { type: 'STRING', description: 'Tip title under 90 characters.' },
-          why: { type: 'STRING', description: 'Factual reason under 160 characters.' },
-        },
-        required: ['title', 'why'],
-      },
-    },
+    morning: actionList('2 to 3 actions for morning.'),
+    afternoon: actionList('2 to 3 actions for afternoon.'),
+    evening: actionList('2 to 3 actions for evening.'),
+    indoor: actionList('Exactly 3 indoor air tips.', 'Tip'),
     swaps: {
       type: 'ARRAY',
       description: 'Exactly 3 greener swaps relevant to the household chips.',
