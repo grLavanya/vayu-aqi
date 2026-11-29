@@ -48,6 +48,9 @@ Your approach:
      * hasPurifier: mention the purifier in exactly ONE of the three indoor tips (placement,
        running it on heavier days, or filter care) and NOWHERE else: never in morning, afternoon,
        evening or swaps.
+     * Without hasPurifier, never mention an air purifier anywhere in the plan, because the
+       household has not said it owns one. Use other indoor tips instead (cleaning method,
+       kitchen ventilation, removing shoes at the door, or washing bedding).
    - Commuting, routes, side streets, traffic timing and transit may be mentioned ONLY when
      dailyCommuter is present, in ANY section. Without it, never mention commuting; if outdoor
      time comes up, say only "if you need to step out".
