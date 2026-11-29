@@ -22,8 +22,8 @@ const VALID_CHIPS = new Set([
 
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 /** Per attempt, covering the response body as well as the headers. */
-const GEMINI_TIMEOUT_MS = 10000;
-/** One retry keeps the worst case near 20 s before the rules fallback appears. */
+const GEMINI_TIMEOUT_MS = 7000;
+/** One retry keeps the worst case near 14 s before the rules fallback appears. */
 const MAX_GEMINI_ATTEMPTS = 2;
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
@@ -248,6 +248,7 @@ async function requestGeminiPlan(
       pm25: reading.pm25,
       pm10: reading.pm10,
       distanceKm: reading.distanceKm,
+      ageMinutes: reading.ageMinutes,
     });
     if (!guarded.ok) {
       throw new GeminiAttemptError(`Guard validation failed (${guarded.reason})`, true);

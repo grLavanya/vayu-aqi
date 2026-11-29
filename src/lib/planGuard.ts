@@ -41,6 +41,7 @@ interface GuardReading {
   pm25: number;
   pm10: number | null;
   distanceKm?: number;
+  ageMinutes?: number;
 }
 
 export type GuardResult = { ok: true; plan: Plan } | { ok: false; reason: string };
@@ -213,6 +214,10 @@ function findInventedNumber(plan: Plan, reading: GuardReading): string | null {
   if (reading.distanceKm != null) {
     permitted.add(reading.distanceKm);
     permitted.add(Math.round(reading.distanceKm));
+  }
+  if (reading.ageMinutes != null) {
+    permitted.add(reading.ageMinutes);
+    permitted.add(Math.round(reading.ageMinutes));
   }
   for (let hour = 0; hour <= 23; hour++) permitted.add(hour);
 
