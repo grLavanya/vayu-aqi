@@ -22,9 +22,9 @@ const VALID_CHIPS = new Set([
 
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 /** Per attempt, covering the response body as well as the headers. */
-const GEMINI_TIMEOUT_MS = 7000;
-/** One retry keeps the worst case near 14 s before the rules fallback appears. */
-const MAX_GEMINI_ATTEMPTS = 2;
+const GEMINI_TIMEOUT_MS = 5500;
+/** Normal calls finish in about 2-4 s; hangs are abandoned and retried (worst case about 16 s). */
+const MAX_GEMINI_ATTEMPTS = 3;
 const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta/models';
 const DEFAULT_GEMINI_MODEL = 'gemini-3.1-flash-lite';
 const ERROR_BODY_LOG_CHARS = 300;

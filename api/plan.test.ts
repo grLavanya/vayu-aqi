@@ -302,6 +302,7 @@ describe('API /api/plan handler', () => {
       .fn()
       .mockResolvedValueOnce(unavailable)
       .mockResolvedValueOnce(unavailable)
+      .mockResolvedValueOnce(unavailable)
       .mockResolvedValueOnce(geminiResponse(validGeminiPlan));
     globalThis.fetch = fetchMock;
 
@@ -314,11 +315,11 @@ describe('API /api/plan handler', () => {
     const first = createMockReqRes('POST', requestPayload);
     await handler(first.req, first.res);
     expect(first.getBody().planSource).toBe('rules');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
 
     const second = createMockReqRes('POST', requestPayload);
     await handler(second.req, second.res);
-    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     expect(second.getBody().planSource).toBe('gemini');
     expect(second.getBody().cacheHit).toBe(false);
   });

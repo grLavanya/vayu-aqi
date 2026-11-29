@@ -26,11 +26,10 @@ interface PlanBlockProps {
 function PlanBlock({ heading, actions, isCurrent = false }: PlanBlockProps) {
   return (
     <div
-      className={`flex flex-col gap-3 rounded-2xl transition ${
-        isCurrent
-          ? 'border-2 border-[var(--mood-accent)]/40 bg-[var(--mood-accent)]/[0.03] p-3.5 shadow-sm sm:p-4'
-          : 'p-1'
-      }`}
+      className={`flex flex-col gap-3 rounded-2xl transition ${isCurrent
+        ? 'border-2 border-[var(--mood-accent)]/40 bg-[var(--mood-accent)]/[0.03] p-3.5 shadow-sm sm:p-4'
+        : 'p-1'
+        }`}
     >
       <div className="flex items-center justify-between">
         <h3 className="text-sm font-semibold uppercase tracking-wide opacity-60">
@@ -60,6 +59,8 @@ interface PlanSheetProps {
 
 export default function PlanSheet({ plan, loading = false, city }: PlanSheetProps) {
   const isDev = useIsDevMode();
+  // While a new plan loads, show nothing from the previous one: it may be for another household.
+  const visiblePlan = loading ? null : plan;
 
   const currentHour = new Date().getHours();
   let currentBlock: 'morning' | 'afternoon' | 'evening' = 'evening';
@@ -70,9 +71,9 @@ export default function PlanSheet({ plan, loading = false, city }: PlanSheetProp
     <Sheet className="p-6">
       <div className="mb-4">
         <h2 className="mb-1 text-xl font-bold tracking-tight">Today's plan</h2>
-        {plan?.summary ? (
+        {visiblePlan?.summary ? (
           <p className="text-sm font-medium leading-relaxed opacity-80">
-            {plan.summary}
+            {visiblePlan.summary}
           </p>
         ) : (
           <p className="text-sm opacity-60">
@@ -82,15 +83,15 @@ export default function PlanSheet({ plan, loading = false, city }: PlanSheetProp
       </div>
 
       {/* Safety note for vulnerable groups */}
-      {plan?.safetyNote && (
+      {visiblePlan?.safetyNote && (
         <div className="mb-5 rounded-xl border border-amber-500/20 bg-amber-500/[0.08] p-3.5 text-xs leading-relaxed text-amber-900">
           <span className="font-semibold">Gentle health note: </span>
-          {plan.safetyNote}
+          {visiblePlan.safetyNote}
         </div>
       )}
 
       {/* Standard guidance fallback notice */}
-      {plan?.planSource === 'rules' && (
+      {visiblePlan?.planSource === 'rules' && (
         <div className="mb-4 rounded-xl border border-black/[0.06] bg-black/[0.02] px-3.5 py-2 text-xs opacity-75">
           Standard guidance. The personalised plan is unavailable right now.
         </div>
@@ -112,17 +113,17 @@ export default function PlanSheet({ plan, loading = false, city }: PlanSheetProp
           <div className="grid gap-6 sm:grid-cols-3">
             <PlanBlock
               heading="Morning"
-              actions={plan?.morning ?? []}
+              actions={visiblePlan?.morning ?? []}
               isCurrent={currentBlock === 'morning'}
             />
             <PlanBlock
               heading="Afternoon"
-              actions={plan?.afternoon ?? []}
+              actions={visiblePlan?.afternoon ?? []}
               isCurrent={currentBlock === 'afternoon'}
             />
             <PlanBlock
               heading="Evening"
-              actions={plan?.evening ?? []}
+              actions={visiblePlan?.evening ?? []}
               isCurrent={currentBlock === 'evening'}
             />
           </div>
@@ -135,16 +136,16 @@ export default function PlanSheet({ plan, loading = false, city }: PlanSheetProp
           Plan for {city || 'your area'}, based on the latest reading.
         </p>
 
-        {isDev && plan && (
+        {isDev && visiblePlan && (
           <div className="flex flex-wrap items-center gap-1.5 text-[11px] opacity-75">
             <span className="rounded-md bg-black/[0.04] px-2 py-0.5">
-              source: <strong className="font-semibold">{plan.planSource || 'rules'}</strong>
+              source: <strong className="font-semibold">{visiblePlan.planSource || 'rules'}</strong>
             </span>
             <span className="rounded-md bg-black/[0.04] px-2 py-0.5">
-              model: {plan.model || 'none'}
+              model: {visiblePlan.model || 'none'}
             </span>
             <span className="rounded-md bg-black/[0.04] px-2 py-0.5">
-              cache: <strong className="font-semibold">{plan.cacheHit ? 'hit' : 'miss'}</strong>
+              cache: <strong className="font-semibold">{visiblePlan.cacheHit ? 'hit' : 'miss'}</strong>
             </span>
           </div>
         )}
