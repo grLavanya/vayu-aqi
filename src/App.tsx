@@ -55,7 +55,7 @@ export default function App() {
           {reading && (
             <>
               <PlanSheet plan={plan} loading={planLoading} city={reading.city} />
-              <InfoSections plan={plan} />
+              <InfoSections plan={plan} loading={planLoading} />
             </>
           )}
         </main>
